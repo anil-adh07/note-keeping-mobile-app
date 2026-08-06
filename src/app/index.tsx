@@ -1,3 +1,4 @@
+import { MaterialIcons } from '@expo/vector-icons';
 import { Stack, useFocusEffect, useRouter } from 'expo-router';
 import { useCallback, useState } from 'react';
 import { FlatList, Pressable, Text, View } from 'react-native';
@@ -59,12 +60,19 @@ const HomeScreen = () => {
             <Pressable
               onPress={() => router.push(`/note/${item.note.id}`)}
               className="h-36 flex-1 rounded-2xl bg-yellow-50 p-3 dark:bg-neutral-800">
-              <Text numberOfLines={2} className="font-semibold text-gray-800 dark:text-neutral-100">
-                {item.note.title || 'Untitled'}
-              </Text>
-              <Text numberOfLines={4} className="mt-1 text-sm text-gray-600 dark:text-neutral-400">
-                {stripHtml(item.note.contentHtml)}
-              </Text>
+              <View className="flex-row items-start justify-between">
+                <View className="flex-1 pr-2">
+                  <Text numberOfLines={2} className="font-semibold text-gray-800 dark:text-neutral-100">
+                    {item.note.title || 'Untitled'}
+                  </Text>
+                  <Text numberOfLines={4} className="mt-1 text-sm text-gray-600 dark:text-neutral-400">
+                    {!item.note.isLocked?stripHtml(item.note.contentHtml):"****"}
+                  </Text>
+                </View>
+                {item.note.isLocked && (
+                  <MaterialIcons name="lock" size={20} color="#F59E0B" />
+                )}
+              </View>
             </Pressable>
           );
         }}

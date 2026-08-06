@@ -1,12 +1,22 @@
 import { MaterialIcons } from '@expo/vector-icons';
 import { Stack, useLocalSearchParams, useNavigation } from 'expo-router';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Alert, Pressable, ScrollView, Text, TextInput, useColorScheme, View } from 'react-native';
+import {
+  Alert,
+  Pressable,
+  ScrollView,
+  Text,
+  TextInput,
+  useColorScheme,
+  View,
+  Modal,
+} from 'react-native';
 import { actions, FONT_SIZE, RichEditor } from 'react-native-pell-rich-editor';
 import Animated, { useAnimatedKeyboard, useAnimatedStyle } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { deleteNote, loadNoteById, upsertNote } from '@/lib/notes-storage';
+import { verifyPassword, createPasswordHash } from '@/lib/password-utils';
 
 const TEXT_COLORS = ['#000000', '#EF4444', '#F59E0B', '#22C55E', '#3B82F6', '#A855F7'];
 type RichEditorHandle = RichEditor & { showAndroidKeyboard: () => void };
@@ -48,6 +58,13 @@ export default function NoteEditorScreen() {
   // What is currently on disk, so edits can be compared against it. Kept in state
   // (not a ref) so saving re-renders and the save button reflects the new state.
   const [savedSnapshot, setSavedSnapshot] = useState({ title: '', contentHtml: '' });
+  const [isLocked, setIsLocked] = useState(false);
+  const [passwordHash, setPasswordHash] = useState<string | null>(null);
+  const [isPasswordPrompted, setIsPasswordPrompted] = useState(false);
+  const [showPasswordDialog, setShowPasswordDialog] = useState(false);
+  const [passwordInput, setPasswordInput] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [dialogMode, setDialogMode] = useState<'lock' | 'unlock' | 'verify'>('lock');
 
   const hasUnsavedChanges =
     title !== savedSnapshot.title || contentHtml !== savedSnapshot.contentHtml;
@@ -59,6 +76,15 @@ export default function NoteEditorScreen() {
         setTitle(note.title);
         setContentHtml(note.contentHtml);
         setSavedSnapshot({ title: note.title, contentHtml: note.contentHtml });
+        setIsLocked(note.isLocked ?? false);
+        setPasswordHash(note.passwordHash ?? null);
+        // If note is locked, show password prompt
+        if (note.isLocked && note.passwordHash) {
+          setDialogMode('verify');
+          setShowPasswordDialog(true);
+        } else {
+          setIsPasswordPrompted(true);
+        }
       }
       setIsLoaded(true);
     });
@@ -74,10 +100,12 @@ export default function NoteEditorScreen() {
         title,
         contentHtml,
         updatedAt: Date.now(),
+        isLocked,
+        passwordHash: isLocked ? passwordHash : undefined,
       });
     }
     setSavedSnapshot({ title, contentHtml });
-  }, [contentHtml, noteId, title]);
+  }, [contentHtml, isLocked, noteId, passwordHash, title]);
 
   const handleDeleteNote = useCallback(() => {
     Alert.alert(
@@ -98,6 +126,69 @@ export default function NoteEditorScreen() {
     );
   }, [noteId, navigation]);
 
+  const handleToggleLock = useCallback(() => {
+    if (isLocked) {
+      setDialogMode('unlock');
+      setPasswordInput('');
+      setShowPasswordDialog(true);
+    } else {
+      setDialogMode('lock');
+      setPasswordInput('');
+      setShowPasswordDialog(true);
+    }
+  }, [isLocked]);
+
+  const handlePasswordSubmit = useCallback(async () => {
+    if (!passwordInput.trim()) {
+      Alert.alert('Error', 'Password cannot be empty');
+      return;
+    }
+
+    if (dialogMode === 'lock') {
+      const hash = createPasswordHash(passwordInput);
+      setPasswordHash(hash);
+      setIsLocked(true);
+      setShowPasswordDialog(false);
+      setPasswordInput('');
+      // Save immediately after locking
+      await upsertNote({
+        id: noteId,
+        title,
+        contentHtml,
+        updatedAt: Date.now(),
+        isLocked: true,
+        passwordHash: hash,
+      });
+      Alert.alert('Success', 'Note is now locked with a password');
+    } else if (dialogMode === 'unlock') {
+      if (verifyPassword(passwordInput, passwordHash || '')) {
+        setIsLocked(false);
+        setPasswordHash(null);
+        setShowPasswordDialog(false);
+        setPasswordInput('');
+        // Save immediately after unlocking
+        await upsertNote({
+          id: noteId,
+          title,
+          contentHtml,
+          updatedAt: Date.now(),
+          isLocked: false,
+        });
+        Alert.alert('Success', 'Note is now unlocked');
+      } else {
+        Alert.alert('Error', 'Incorrect password');
+      }
+    } else if (dialogMode === 'verify') {
+      if (verifyPassword(passwordInput, passwordHash || '')) {
+        setIsPasswordPrompted(true);
+        setShowPasswordDialog(false);
+        setPasswordInput('');
+      } else {
+        Alert.alert('Error', 'Incorrect password. Access denied.');
+      }
+    }
+  }, [dialogMode, passwordHash, passwordInput, noteId, title, contentHtml]);
+
   // Set via setOptions rather than an inline <Stack.Screen options> object: a new
   // options object on every render re-triggers navigation state updates and loops.
   useLayoutEffect(() => {
@@ -117,6 +208,17 @@ export default function NoteEditorScreen() {
           </Pressable>
           <View className="w-2" />
           <Pressable
+            onPress={handleToggleLock}
+            hitSlop={12}
+            className="h-10 w-10 items-center justify-center">
+            <MaterialIcons
+              name={isLocked ? 'lock' : 'lock-open'}
+              size={24}
+              color={isLocked ? '#F59E0B' : isDark ? '#9CA3AF' : '#D1D5DB'}
+            />
+          </Pressable>
+          <View className="w-2" />
+          <Pressable
             onPress={handleDeleteNote}
             hitSlop={12}
             className="h-10 w-10 items-center justify-center">
@@ -125,7 +227,7 @@ export default function NoteEditorScreen() {
         </View>
       ),
     });
-  }, [hasUnsavedChanges, isDark, navigation, saveNote, handleDeleteNote]);
+  }, [hasUnsavedChanges, isDark, isLocked, navigation, saveNote, handleDeleteNote, handleToggleLock]);
 
   // Intercept both the header back button and the Android hardware back.
   useEffect(() => {
@@ -234,7 +336,7 @@ export default function NoteEditorScreen() {
   if (!isLoaded) return <View className="flex-1 bg-white dark:bg-neutral-900" />;
 
   return (
-    <View className="flex-1 bg-white dark:bg-neutral-900">
+    <View className="flex-1 bg-white dark:bg-neutral-900" pointerEvents={showPasswordDialog && dialogMode === 'verify' ? 'none' : 'auto'}>
       <Stack.Screen
         options={{
           title: isNewNote ? 'New Note' : 'Edit Note',
@@ -243,13 +345,16 @@ export default function NoteEditorScreen() {
       />
       <TextInput
         value={title}
-        onChangeText={setTitle}
+        onChangeText={isPasswordPrompted ? setTitle : () => {}}
+        editable={isPasswordPrompted}
         placeholder="Title"
         placeholderTextColor={isDark ? '#737373' : '#9CA3AF'}
         className="border-b border-gray-200 px-4 py-3 text-lg font-semibold text-black dark:border-neutral-700 dark:text-white"
       />
-      <RichEditor
-        ref={editorRef}
+
+      {isPasswordPrompted ? (
+        <RichEditor
+          ref={editorRef}
         initialContentHTML={contentHtml}
         placeholder="Start typing your note..."
         style={{ flex: 1 }}
@@ -263,7 +368,17 @@ export default function NoteEditorScreen() {
         }}
         editorInitializedCallback={installSelectionTracker}
         onChange={setContentHtml}
-      />
+        />
+      ) : (
+        <View className="flex-1 items-center justify-center bg-gray-50 dark:bg-neutral-800">
+          <Text className="text-6xl text-gray-300 dark:text-neutral-600 mb-4">🔒</Text>
+          <Text className="text-gray-600 dark:text-neutral-400 text-center px-6">
+            This note is locked. Enter your password to view the content.
+          </Text>
+        </View>
+      )}
+
+      {isPasswordPrompted && (
       <Animated.View
         className="absolute left-0 right-0 border-t border-gray-100 bg-white dark:border-neutral-700 dark:bg-neutral-900"
         style={[{ bottom: insets.bottom }, toolbarAnimatedStyle]}>
@@ -424,6 +539,95 @@ export default function NoteEditorScreen() {
           </ToolbarButton>
         </ScrollView>
       </Animated.View>
+      )}
+
+      {!isPasswordPrompted && isLocked && (
+        <View className="absolute inset-0 bg-black/50 items-center justify-center" />
+      )}
+
+      <Modal
+        visible={showPasswordDialog}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          if (!isPasswordPrompted && dialogMode !== 'verify') {
+            setShowPasswordDialog(false);
+          }
+        }}>
+        <View className="flex-1 bg-black/50 items-center justify-center px-6">
+          <View
+            className={`w-full rounded-2xl p-6 ${
+              isDark ? 'bg-neutral-800' : 'bg-white'
+            }`}
+            pointerEvents="auto">
+            <Text
+              className={`text-xl font-bold mb-4 ${
+                isDark ? 'text-white' : 'text-gray-800'
+              }`}>
+              {dialogMode === 'lock' ? '🔒 Lock Note' : dialogMode === 'unlock' ? '🔓 Unlock Note' : '🔐 Enter Password'}
+            </Text>
+            <Text
+              className={`mb-4 ${
+                isDark ? 'text-neutral-400' : 'text-gray-600'
+              }`}>
+              {dialogMode === 'lock'
+                ? 'Set a password to protect this note'
+                : dialogMode === 'unlock'
+                ? 'Enter your password to unlock'
+                : 'Enter your password to access this note'}
+            </Text>
+
+            <View
+              className={`flex-row items-center border rounded-lg mb-6 ${
+                isDark
+                  ? 'bg-neutral-700 border-neutral-600'
+                  : 'bg-gray-50 border-gray-200'
+              }`}>
+              <TextInput
+                placeholder="Enter password"
+                placeholderTextColor={isDark ? '#737373' : '#9CA3AF'}
+                secureTextEntry={!showPassword}
+                value={passwordInput}
+                onChangeText={setPasswordInput}
+                className={`flex-1 px-4 py-3 ${
+                  isDark ? 'text-white' : 'text-gray-800'
+                }`}
+              />
+              <Pressable
+                onPress={() => setShowPassword(!showPassword)}
+                className="px-3 py-3">
+                <MaterialIcons
+                  name={showPassword ? 'visibility' : 'visibility-off'}
+                  size={20}
+                  color={isDark ? '#9CA3AF' : '#6B7280'}
+                />
+              </Pressable>
+            </View>
+
+            <View className="flex-row gap-3">
+              <Pressable
+                onPress={() => {
+                  setShowPasswordDialog(false);
+                  setPasswordInput('');
+                  setShowPassword(false);
+                  if (dialogMode === 'verify' && isPasswordPrompted === false) {
+                    navigation.goBack();
+                  }
+                }}
+                className="flex-1 py-3 px-4 rounded-lg items-center justify-center bg-gray-300">
+                <Text className="font-semibold text-gray-700">Cancel</Text>
+              </Pressable>
+              <Pressable
+                onPress={handlePasswordSubmit}
+                className="flex-1 py-3 px-4 rounded-lg bg-blue-500 items-center justify-center">
+                <Text className="font-semibold text-white">
+                  {dialogMode === 'lock' ? 'Lock' : 'Confirm'}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }

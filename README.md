@@ -30,6 +30,13 @@ A feature-rich note-taking Android application built with React Native and Expo.
 - **Delete Note** — Trash icon in header to permanently delete a note with confirmation
 - **Auto-delete Blank Notes** — Empty notes are automatically deleted instead of saved
 
+### 🔐 Security & Password Protection
+- **Lock Individual Notes** — Click the lock icon to password-protect any note
+- **Password Prompt** — Locked notes require password entry before opening
+- **Lock Status Indicator** — Lock icon in header shows current lock state (amber when locked)
+- **Lock Badge** — Locked notes show a lock icon badge in the notes grid
+- **Password Setup** — Simple password dialog to set or remove note protection
+
 ### 🌓 User Experience
 - **Dark/Light Mode** — Full dark mode support following system settings
 - **Status Bar Awareness** — Adapts colors for readability in both themes
