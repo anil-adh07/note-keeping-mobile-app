@@ -1,98 +1,76 @@
-import * as Device from 'expo-device';
-import { Platform, StyleSheet } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { Stack, useFocusEffect, useRouter } from 'expo-router';
+import { useCallback, useState } from 'react';
+import { FlatList, Pressable, Text, View } from 'react-native';
 
-import { AnimatedIcon } from '@/components/animated-icon';
-import { HintRow } from '@/components/hint-row';
-import { ThemedText } from '@/components/themed-text';
-import { ThemedView } from '@/components/themed-view';
-import { WebBadge } from '@/components/web-badge';
-import { BottomTabInset, MaxContentWidth, Spacing } from '@/constants/theme';
+import { loadNotes } from '@/lib/notes-storage';
+import { Note } from '@/types/note';
 
-function getDevMenuHint() {
-  if (Platform.OS === 'web') {
-    return <ThemedText type="small">use browser devtools</ThemedText>;
+const GRID_COLUMNS = 2;
+
+type GridItem = { kind: 'note'; key: string; note: Note } | { kind: 'filler'; key: string };
+
+const stripHtml = (html: string) => html.replace(/<[^>]*>/g, ' ').trim();
+
+// An empty cell pads the last row so a lone card keeps the same width as the
+// others instead of stretching across the grid.
+const buildGridItems = (notes: Note[]): GridItem[] => {
+  const items: GridItem[] = notes.map((note) => ({ kind: 'note' as const, key: note.id, note }));
+  if (items.length % GRID_COLUMNS !== 0) {
+    items.push({ kind: 'filler', key: 'filler' });
   }
-  if (Device.isDevice) {
-    return (
-      <ThemedText type="small">
-        shake device or press <ThemedText type="code">m</ThemedText> in terminal
-      </ThemedText>
-    );
-  }
-  const shortcut = Platform.OS === 'android' ? 'cmd+m (or ctrl+m)' : 'cmd+d';
-  return (
-    <ThemedText type="small">
-      press <ThemedText type="code">{shortcut}</ThemedText>
-    </ThemedText>
+  return items;
+};
+
+const HomeScreen = () => {
+  const router = useRouter();
+  const [notes, setNotes] = useState<Note[]>([]);
+
+  useFocusEffect(
+    useCallback(() => {
+      loadNotes().then((loadedNotes) => {
+        setNotes(loadedNotes.sort((a, b) => b.updatedAt - a.updatedAt));
+      });
+    }, [])
   );
-}
 
-export default function HomeScreen() {
   return (
-    <ThemedView style={styles.container}>
-      <SafeAreaView style={styles.safeArea}>
-        <ThemedView style={styles.heroSection}>
-          <AnimatedIcon />
-          <ThemedText type="title" style={styles.title}>
-            Welcome to&nbsp;Expo
-          </ThemedText>
-        </ThemedView>
+    <View className="flex-1 bg-white px-3 pt-4 dark:bg-neutral-900">
+      <Stack.Screen options={{ title: 'Note Keeping' }} />
+      <FlatList
+        data={buildGridItems(notes)}
+        keyExtractor={(item) => item.key}
+        numColumns={GRID_COLUMNS}
+        columnWrapperStyle={{ gap: 12 }}
+        contentContainerStyle={{ gap: 12, paddingBottom: 24 }}
+        ListHeaderComponent={
+          <Pressable
+            onPress={() => router.push('/note/new')}
+            className="mb-3 h-20 flex-row items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-blue-400 bg-blue-50 dark:border-blue-800 dark:bg-blue-950/40">
+            <Text className="text-3xl text-blue-500 dark:text-blue-300">+</Text>
+            <Text className="text-base font-medium text-blue-500 dark:text-blue-300">
+              Blank Note
+            </Text>
+          </Pressable>
+        }
+        renderItem={({ item }) => {
+          if (item.kind === 'filler') return <View className="h-36 flex-1" />;
 
-        <ThemedText type="code" style={styles.code}>
-          get started
-        </ThemedText>
-
-        <ThemedView type="backgroundElement" style={styles.stepContainer}>
-          <HintRow
-            title="Try editing"
-            hint={<ThemedText type="code">src/app/index.tsx</ThemedText>}
-          />
-          <HintRow title="Dev tools" hint={getDevMenuHint()} />
-          <HintRow
-            title="Fresh start"
-            hint={<ThemedText type="code">npm run reset-project</ThemedText>}
-          />
-        </ThemedView>
-
-        {Platform.OS === 'web' && <WebBadge />}
-      </SafeAreaView>
-    </ThemedView>
+          return (
+            <Pressable
+              onPress={() => router.push(`/note/${item.note.id}`)}
+              className="h-36 flex-1 rounded-2xl bg-yellow-50 p-3 dark:bg-neutral-800">
+              <Text numberOfLines={2} className="font-semibold text-gray-800 dark:text-neutral-100">
+                {item.note.title || 'Untitled'}
+              </Text>
+              <Text numberOfLines={4} className="mt-1 text-sm text-gray-600 dark:text-neutral-400">
+                {stripHtml(item.note.contentHtml)}
+              </Text>
+            </Pressable>
+          );
+        }}
+      />
+    </View>
   );
-}
+};
 
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    justifyContent: 'center',
-    flexDirection: 'row',
-  },
-  safeArea: {
-    flex: 1,
-    paddingHorizontal: Spacing.four,
-    alignItems: 'center',
-    gap: Spacing.three,
-    paddingBottom: BottomTabInset + Spacing.three,
-    maxWidth: MaxContentWidth,
-  },
-  heroSection: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    flex: 1,
-    paddingHorizontal: Spacing.four,
-    gap: Spacing.four,
-  },
-  title: {
-    textAlign: 'center',
-  },
-  code: {
-    textTransform: 'uppercase',
-  },
-  stepContainer: {
-    gap: Spacing.three,
-    alignSelf: 'stretch',
-    paddingHorizontal: Spacing.three,
-    paddingVertical: Spacing.four,
-    borderRadius: Spacing.four,
-  },
-});
+export default HomeScreen;
