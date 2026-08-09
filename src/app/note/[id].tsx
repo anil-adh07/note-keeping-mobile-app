@@ -1,22 +1,14 @@
 import { MaterialIcons } from '@expo/vector-icons';
 import { Stack, useLocalSearchParams, useNavigation } from 'expo-router';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import {
-  Alert,
-  Pressable,
-  ScrollView,
-  Text,
-  TextInput,
-  useColorScheme,
-  View,
-  Modal,
-} from 'react-native';
+import { Alert, Pressable, ScrollView, Text, TextInput, useColorScheme, View } from 'react-native';
 import { actions, FONT_SIZE, RichEditor } from 'react-native-pell-rich-editor';
 import Animated, { useAnimatedKeyboard, useAnimatedStyle } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { PasswordDialog } from '@/components/password-dialog';
 import { deleteNote, loadNoteById, upsertNote } from '@/lib/notes-storage';
-import { verifyPassword, createPasswordHash } from '@/lib/password-utils';
+import { createPasswordHash, verifyPassword } from '@/lib/password-utils';
 
 const TEXT_COLORS = ['#000000', '#EF4444', '#F59E0B', '#22C55E', '#3B82F6', '#A855F7'];
 type RichEditorHandle = RichEditor & { showAndroidKeyboard: () => void };
@@ -37,6 +29,10 @@ export default function NoteEditorScreen() {
   const isDark = useColorScheme() === 'dark';
   const iconColor = isDark ? '#E5E5E5' : '#374151';
 
+  // Measured rather than hard-coded so the reserved space below tracks the real
+  // toolbar (it grows with font scaling). The default matches its resting height.
+  const [toolbarHeight, setToolbarHeight] = useState(52);
+
   const toolbarAnimatedStyle = useAnimatedStyle(() => {
     const keyboardHeight = Math.max(keyboard.height.value, 0);
     const bottomInsetOffset = keyboardHeight > 0 ? insets.bottom : 0;
@@ -45,7 +41,39 @@ export default function NoteEditorScreen() {
     };
   });
 
+  // The toolbar floats above the editor, so without this the WebView viewport runs
+  // on underneath it (and under the keyboard). The caret then only scrolls into
+  // view once it passes the hidden bottom edge, a couple of lines too late.
+  const editorAreaAnimatedStyle = useAnimatedStyle(() => {
+    const keyboardHeight = Math.max(keyboard.height.value, 0);
+    return {
+      marginBottom: Math.max(keyboardHeight, insets.bottom) + toolbarHeight,
+    };
+  });
+
   const editorRef = useRef<RichEditor>(null);
+  const editorScrollRef = useRef<ScrollView>(null);
+  // Kept in a ref so scroll bookkeeping never triggers a re-render while typing.
+  const editorViewport = useRef({ height: 0, offset: 0 });
+
+  // The editor reports the caret line's offset from the top of its content. Only
+  // scroll when that line is actually outside the viewport, otherwise every
+  // keystroke would yank the view and fight manual scrolling.
+  const handleCursorPosition = useCallback((offsetY: number) => {
+    const { height, offset } = editorViewport.current;
+    if (height === 0) return;
+
+    const margin = 40;
+    const lineHeight = 28;
+    const caretTop = offsetY;
+    const caretBottom = offsetY + lineHeight;
+
+    if (caretBottom > offset + height - margin) {
+      editorScrollRef.current?.scrollTo({ y: caretBottom - height + margin, animated: true });
+    } else if (caretTop < offset + margin) {
+      editorScrollRef.current?.scrollTo({ y: Math.max(caretTop - margin, 0), animated: true });
+    }
+  }, []);
   const [noteId] = useState(() => (isNewNote ? Date.now().toString() : id));
   const [title, setTitle] = useState('');
   const [contentHtml, setContentHtml] = useState('');
@@ -60,14 +88,21 @@ export default function NoteEditorScreen() {
   const [savedSnapshot, setSavedSnapshot] = useState({ title: '', contentHtml: '' });
   const [isLocked, setIsLocked] = useState(false);
   const [passwordHash, setPasswordHash] = useState<string | null>(null);
-  const [isPasswordPrompted, setIsPasswordPrompted] = useState(false);
+  // Starts unlocked: a new note is always accessible, and an existing locked note
+  // flips this to false once it loads (the screen renders blank until then).
+  const [isUnlocked, setIsUnlocked] = useState(true);
   const [showPasswordDialog, setShowPasswordDialog] = useState(false);
-  const [passwordInput, setPasswordInput] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
   const [dialogMode, setDialogMode] = useState<'lock' | 'unlock' | 'verify'>('lock');
 
+  // Content stays hidden until a locked note is unlocked for this visit.
+  const isContentHidden = isLocked && !isUnlocked;
+
+  const isBlankNote = !title.trim() && !contentHtml.replace(/<[^>]*>/g, '').trim();
+
+  // A brand-new, still-empty note has nothing worth warning about on the way out.
   const hasUnsavedChanges =
-    title !== savedSnapshot.title || contentHtml !== savedSnapshot.contentHtml;
+    !(isNewNote && isBlankNote) &&
+    (title !== savedSnapshot.title || contentHtml !== savedSnapshot.contentHtml);
 
   useEffect(() => {
     if (isNewNote) return;
@@ -78,12 +113,11 @@ export default function NoteEditorScreen() {
         setSavedSnapshot({ title: note.title, contentHtml: note.contentHtml });
         setIsLocked(note.isLocked ?? false);
         setPasswordHash(note.passwordHash ?? null);
-        // If note is locked, show password prompt
+        // A locked note stays hidden until the password is verified this visit.
         if (note.isLocked && note.passwordHash) {
+          setIsUnlocked(false);
           setDialogMode('verify');
           setShowPasswordDialog(true);
-        } else {
-          setIsPasswordPrompted(true);
         }
       }
       setIsLoaded(true);
@@ -127,46 +161,49 @@ export default function NoteEditorScreen() {
   }, [noteId, navigation]);
 
   const handleToggleLock = useCallback(() => {
-    if (isLocked) {
-      setDialogMode('unlock');
-      setPasswordInput('');
-      setShowPasswordDialog(true);
-    } else {
-      setDialogMode('lock');
-      setPasswordInput('');
-      setShowPasswordDialog(true);
-    }
-  }, [isLocked]);
-
-  const handlePasswordSubmit = useCallback(async () => {
-    if (!passwordInput.trim()) {
-      Alert.alert('Error', 'Password cannot be empty');
+    if (!isLocked && isBlankNote) {
+      Alert.alert('Nothing to lock', 'Add a title or some content before locking this note.');
       return;
     }
+    setDialogMode(isLocked ? 'unlock' : 'lock');
+    setShowPasswordDialog(true);
+  }, [isBlankNote, isLocked]);
 
-    if (dialogMode === 'lock') {
-      const hash = createPasswordHash(passwordInput);
-      setPasswordHash(hash);
-      setIsLocked(true);
-      setShowPasswordDialog(false);
-      setPasswordInput('');
-      // Save immediately after locking
-      await upsertNote({
-        id: noteId,
-        title,
-        contentHtml,
-        updatedAt: Date.now(),
-        isLocked: true,
-        passwordHash: hash,
-      });
-      Alert.alert('Success', 'Note is now locked with a password');
-    } else if (dialogMode === 'unlock') {
-      if (verifyPassword(passwordInput, passwordHash || '')) {
+  const handlePasswordSubmit = useCallback(
+    async (password: string) => {
+      if (!password.trim()) {
+        Alert.alert('Error', 'Password cannot be empty');
+        return;
+      }
+
+      if (dialogMode === 'lock') {
+        const hash = createPasswordHash(password);
+        setPasswordHash(hash);
+        setIsLocked(true);
+        setShowPasswordDialog(false);
+        // Locking persists the note too, so the snapshot has to move with it or the
+        // screen would still claim there are unsaved changes.
+        await upsertNote({
+          id: noteId,
+          title,
+          contentHtml,
+          updatedAt: Date.now(),
+          isLocked: true,
+          passwordHash: hash,
+        });
+        setSavedSnapshot({ title, contentHtml });
+        Alert.alert('Locked', 'This note now requires a password to open.');
+        return;
+      }
+
+      if (dialogMode === 'unlock') {
+        if (!verifyPassword(password, passwordHash ?? '')) {
+          Alert.alert('Error', 'Incorrect password');
+          return;
+        }
         setIsLocked(false);
         setPasswordHash(null);
         setShowPasswordDialog(false);
-        setPasswordInput('');
-        // Save immediately after unlocking
         await upsertNote({
           id: noteId,
           title,
@@ -174,60 +211,80 @@ export default function NoteEditorScreen() {
           updatedAt: Date.now(),
           isLocked: false,
         });
-        Alert.alert('Success', 'Note is now unlocked');
-      } else {
-        Alert.alert('Error', 'Incorrect password');
+        setSavedSnapshot({ title, contentHtml });
+        Alert.alert('Unlocked', 'This note no longer requires a password.');
+        return;
       }
-    } else if (dialogMode === 'verify') {
-      if (verifyPassword(passwordInput, passwordHash || '')) {
-        setIsPasswordPrompted(true);
-        setShowPasswordDialog(false);
-        setPasswordInput('');
-      } else {
+
+      if (!verifyPassword(password, passwordHash ?? '')) {
         Alert.alert('Error', 'Incorrect password. Access denied.');
+        return;
       }
+      setIsUnlocked(true);
+      setShowPasswordDialog(false);
+    },
+    [dialogMode, passwordHash, noteId, title, contentHtml]
+  );
+
+  // Closing the verify prompt without the password means leaving the note.
+  const handlePasswordCancel = useCallback(() => {
+    setShowPasswordDialog(false);
+    if (dialogMode === 'verify') {
+      navigation.goBack();
     }
-  }, [dialogMode, passwordHash, passwordInput, noteId, title, contentHtml]);
+  }, [dialogMode, navigation]);
 
   // Set via setOptions rather than an inline <Stack.Screen options> object: a new
   // options object on every render re-triggers navigation state updates and loops.
   useLayoutEffect(() => {
     navigation.setOptions({
-      headerRight: () => (
-        <View className="flex-row items-center pr-2">
-          <Pressable
-            onPress={saveNote}
-            disabled={!hasUnsavedChanges}
-            hitSlop={12}
-            className="h-10 w-10 items-center justify-center">
-            <MaterialIcons
-              name="save"
-              size={24}
-              color={hasUnsavedChanges ? '#3B82F6' : isDark ? '#525252' : '#D1D5DB'}
-            />
-          </Pressable>
-          <View className="w-2" />
-          <Pressable
-            onPress={handleToggleLock}
-            hitSlop={12}
-            className="h-10 w-10 items-center justify-center">
-            <MaterialIcons
-              name={isLocked ? 'lock' : 'lock-open'}
-              size={24}
-              color={isLocked ? '#F59E0B' : isDark ? '#9CA3AF' : '#D1D5DB'}
-            />
-          </Pressable>
-          <View className="w-2" />
-          <Pressable
-            onPress={handleDeleteNote}
-            hitSlop={12}
-            className="h-10 w-10 items-center justify-center">
-            <MaterialIcons name="delete" size={24} color={isDark ? '#EF4444' : '#DC2626'} />
-          </Pressable>
-        </View>
-      ),
+      // A locked note exposes no actions until it is unlocked.
+      headerRight: isContentHidden
+        ? undefined
+        : () => (
+            <View className="flex-row items-center pr-2">
+              <Pressable
+                onPress={saveNote}
+                disabled={!hasUnsavedChanges}
+                hitSlop={12}
+                className="h-10 w-10 items-center justify-center">
+                <MaterialIcons
+                  name="save"
+                  size={24}
+                  color={hasUnsavedChanges ? '#3B82F6' : isDark ? '#525252' : '#D1D5DB'}
+                />
+              </Pressable>
+              <View className="w-2" />
+              <Pressable
+                onPress={handleToggleLock}
+                hitSlop={12}
+                className="h-10 w-10 items-center justify-center">
+                <MaterialIcons
+                  name={isLocked ? 'lock' : 'lock-open'}
+                  size={24}
+                  color={isLocked ? '#F59E0B' : isDark ? '#9CA3AF' : '#D1D5DB'}
+                />
+              </Pressable>
+              <View className="w-2" />
+              <Pressable
+                onPress={handleDeleteNote}
+                hitSlop={12}
+                className="h-10 w-10 items-center justify-center">
+                <MaterialIcons name="delete" size={24} color={isDark ? '#EF4444' : '#DC2626'} />
+              </Pressable>
+            </View>
+          ),
     });
-  }, [hasUnsavedChanges, isDark, isLocked, navigation, saveNote, handleDeleteNote, handleToggleLock]);
+  }, [
+    hasUnsavedChanges,
+    isContentHidden,
+    isDark,
+    isLocked,
+    navigation,
+    saveNote,
+    handleDeleteNote,
+    handleToggleLock,
+  ]);
 
   // Intercept both the header back button and the Android hardware back.
   useEffect(() => {
@@ -266,24 +323,58 @@ export default function NoteEditorScreen() {
     editorRef.current?.registerToolbar((items) => {
       setActiveActions(items.map((item) => (typeof item === 'string' ? item : item.type)));
     });
+    // Idempotent, and safe to call from several lifecycle hooks: the flag is only
+    // latched once the listeners are actually attached, and it retries until the
+    // editor element exists rather than giving up on the first miss.
     editorRef.current?.injectJavascript(`
       (function () {
         if (window.__selectionTrackerInstalled) return;
-        window.__selectionTrackerInstalled = true;
-        var content = document.querySelector('.pell-content');
-        if (!content) return;
-        var saveRange = function () {
-          var selection = window.getSelection();
-          if (!selection || selection.rangeCount === 0) return;
-          if (!content.contains(selection.anchorNode)) return;
-          window.__savedRange = selection.getRangeAt(0).cloneRange();
-        };
-        ['touchend', 'mouseup', 'keyup'].forEach(function (eventName) {
-          content.addEventListener(eventName, function () {
-            // Let the browser settle the selection before reading it.
-            setTimeout(saveRange, 0);
+
+        var attach = function () {
+          var content = document.querySelector('.pell-content');
+          if (!content) return false;
+
+          var saveFromUser = function () {
+            var selection = window.getSelection();
+            if (!selection || selection.rangeCount === 0) return;
+            if (!content.contains(selection.anchorNode)) return;
+            window.__savedRange = selection.getRangeAt(0).cloneRange();
+          };
+
+          // Real interaction inside the editor: trust whatever it leaves behind,
+          // including a collapsed caret (that is the user moving the cursor).
+          ['touchend', 'mouseup', 'keyup'].forEach(function (eventName) {
+            content.addEventListener(eventName, function () {
+              setTimeout(saveFromUser, 0);
+            });
           });
-        });
+
+          // Note: the editor never scrolls internally (the WebView is created with
+          // scrollEnabled={false} and grows to fit its content), so keeping the
+          // caret visible is the parent ScrollView's job via onCursorPosition.
+
+          // Safety net for selections made via the native text handles, which do
+          // not always emit the events above. Collapsed ranges are ignored here so
+          // that the blur-time collapse cannot wipe a real selection.
+          document.addEventListener('selectionchange', function () {
+            var selection = window.getSelection();
+            if (!selection || selection.rangeCount === 0) return;
+            var range = selection.getRangeAt(0);
+            if (range.collapsed) return;
+            if (!content.contains(selection.anchorNode)) return;
+            window.__savedRange = range.cloneRange();
+          });
+
+          window.__selectionTrackerInstalled = true;
+          return true;
+        };
+
+        if (!attach()) {
+          var attempts = 0;
+          var timer = setInterval(function () {
+            if (attach() || ++attempts > 40) clearInterval(timer);
+          }, 100);
+        }
       })();
       true;
     `);
@@ -308,13 +399,35 @@ export default function NoteEditorScreen() {
       (function () {
         var content = document.querySelector('.pell-content');
         if (!content) return;
+
+        // Prefer the tracked range, but fall back to a live selection if one exists.
         var range = window.__savedRange;
+        if (!range || range.collapsed) {
+          var live = window.getSelection();
+          if (live && live.rangeCount > 0 && !live.getRangeAt(0).collapsed) {
+            range = live.getRangeAt(0);
+          }
+        }
+
         if (range && !range.collapsed && content.contains(range.commonAncestorContainer)) {
           try {
+            var holder = document.createElement('div');
+            holder.appendChild(range.extractContents());
+
+            // An inner span carrying the same property would win over the new
+            // wrapper, so re-applying would silently do nothing. Strip those first.
+            var descendants = holder.querySelectorAll('*');
+            Array.prototype.forEach.call(descendants, function (element) {
+              if (element.style) element.style.removeProperty('${cssProperty}');
+              if ('${cssProperty}' === 'color') element.removeAttribute('color');
+              if ('${cssProperty}' === 'font-size') element.removeAttribute('size');
+            });
+
             var span = document.createElement('span');
             span.style.setProperty('${cssProperty}', '${cssValue}');
-            span.appendChild(range.extractContents());
+            while (holder.firstChild) span.appendChild(holder.firstChild);
             range.insertNode(span);
+
             var restored = document.createRange();
             restored.selectNodeContents(span);
             window.__savedRange = restored.cloneRange();
@@ -336,7 +449,7 @@ export default function NoteEditorScreen() {
   if (!isLoaded) return <View className="flex-1 bg-white dark:bg-neutral-900" />;
 
   return (
-    <View className="flex-1 bg-white dark:bg-neutral-900" pointerEvents={showPasswordDialog && dialogMode === 'verify' ? 'none' : 'auto'}>
+    <View className="flex-1 bg-white dark:bg-neutral-900">
       <Stack.Screen
         options={{
           title: isNewNote ? 'New Note' : 'Edit Note',
@@ -345,41 +458,73 @@ export default function NoteEditorScreen() {
       />
       <TextInput
         value={title}
-        onChangeText={isPasswordPrompted ? setTitle : () => {}}
-        editable={isPasswordPrompted}
+        onChangeText={setTitle}
+        editable={!isContentHidden}
         placeholder="Title"
         placeholderTextColor={isDark ? '#737373' : '#9CA3AF'}
         className="border-b border-gray-200 px-4 py-3 text-lg font-semibold text-black dark:border-neutral-700 dark:text-white"
       />
 
-      {isPasswordPrompted ? (
-        <RichEditor
-          ref={editorRef}
-        initialContentHTML={contentHtml}
-        placeholder="Start typing your note..."
-        style={{ flex: 1 }}
-        editorStyle={{
-          backgroundColor: isDark ? '#171717' : '#FFFFFF',
-          color: isDark ? '#F5F5F5' : '#111827',
-          placeholderColor: isDark ? '#737373' : '#9CA3AF',
-          contentCSSText: 'font-size: 16px; padding: 12px;',
-          cssText:
-            '.pell-content ol, .pell-content ul { padding-left: 14px; margin-left: 0; margin-top: 4px; margin-bottom: 4px; }',
-        }}
-        editorInitializedCallback={installSelectionTracker}
-        onChange={setContentHtml}
-        />
-      ) : (
-        <View className="flex-1 items-center justify-center bg-gray-50 dark:bg-neutral-800">
-          <Text className="text-6xl text-gray-300 dark:text-neutral-600 mb-4">🔒</Text>
-          <Text className="text-gray-600 dark:text-neutral-400 text-center px-6">
-            This note is locked. Enter your password to view the content.
-          </Text>
+      {isContentHidden ? (
+        // While the prompt is up the placeholder would just be noise behind it.
+        <View className="flex-1 items-center justify-center bg-gray-50 px-6 dark:bg-neutral-800">
+          {!showPasswordDialog && (
+            <>
+              <MaterialIcons name="lock" size={56} color={isDark ? '#525252' : '#D1D5DB'} />
+              <Text className="mt-4 text-center text-gray-600 dark:text-neutral-400">
+                This note is locked. Enter your password to view the content.
+              </Text>
+              <Pressable
+                onPress={() => {
+                  setDialogMode('verify');
+                  setShowPasswordDialog(true);
+                }}
+                className="mt-6 rounded-lg bg-blue-500 px-6 py-3">
+                <Text className="font-semibold text-white">Enter Password</Text>
+              </Pressable>
+            </>
+          )}
         </View>
+      ) : (
+        // The editor grows to fit its content and cannot scroll itself, so it has
+        // to sit in a ScrollView. flexGrow keeps it filling a short screen.
+        <Animated.View style={[{ flex: 1 }, editorAreaAnimatedStyle]}>
+          <ScrollView
+            ref={editorScrollRef}
+            keyboardShouldPersistTaps="always"
+            scrollEventThrottle={16}
+            onLayout={(event) => {
+              editorViewport.current.height = event.nativeEvent.layout.height;
+            }}
+            onScroll={(event) => {
+              editorViewport.current.offset = event.nativeEvent.contentOffset.y;
+            }}
+            contentContainerStyle={{ flexGrow: 1, paddingBottom: 24 }}>
+            <RichEditor
+              ref={editorRef}
+              initialContentHTML={contentHtml}
+              placeholder="Start typing your note..."
+              initialHeight={320}
+              editorStyle={{
+                backgroundColor: isDark ? '#171717' : '#FFFFFF',
+                color: isDark ? '#F5F5F5' : '#111827',
+                placeholderColor: isDark ? '#737373' : '#9CA3AF',
+                contentCSSText: 'font-size: 16px; padding: 12px; padding-bottom: 24px;',
+                cssText:
+                  '.pell-content ol, .pell-content ul { padding-left: 14px; margin-left: 0; margin-top: 4px; margin-bottom: 4px; }',
+              }}
+              editorInitializedCallback={installSelectionTracker}
+              onFocus={installSelectionTracker}
+              onChange={setContentHtml}
+              onCursorPosition={handleCursorPosition}
+            />
+          </ScrollView>
+        </Animated.View>
       )}
 
-      {isPasswordPrompted && (
+      {!isContentHidden && (
       <Animated.View
+        onLayout={(event) => setToolbarHeight(event.nativeEvent.layout.height)}
         className="absolute left-0 right-0 border-t border-gray-100 bg-white dark:border-neutral-700 dark:bg-neutral-900"
         style={[{ bottom: insets.bottom }, toolbarAnimatedStyle]}>
         {isFontSizePickerOpen && (
@@ -541,93 +686,26 @@ export default function NoteEditorScreen() {
       </Animated.View>
       )}
 
-      {!isPasswordPrompted && isLocked && (
-        <View className="absolute inset-0 bg-black/50 items-center justify-center" />
-      )}
-
-      <Modal
+      <PasswordDialog
         visible={showPasswordDialog}
-        transparent
-        animationType="fade"
-        onRequestClose={() => {
-          if (!isPasswordPrompted && dialogMode !== 'verify') {
-            setShowPasswordDialog(false);
-          }
-        }}>
-        <View className="flex-1 bg-black/50 items-center justify-center px-6">
-          <View
-            className={`w-full rounded-2xl p-6 ${
-              isDark ? 'bg-neutral-800' : 'bg-white'
-            }`}
-            pointerEvents="auto">
-            <Text
-              className={`text-xl font-bold mb-4 ${
-                isDark ? 'text-white' : 'text-gray-800'
-              }`}>
-              {dialogMode === 'lock' ? '🔒 Lock Note' : dialogMode === 'unlock' ? '🔓 Unlock Note' : '🔐 Enter Password'}
-            </Text>
-            <Text
-              className={`mb-4 ${
-                isDark ? 'text-neutral-400' : 'text-gray-600'
-              }`}>
-              {dialogMode === 'lock'
-                ? 'Set a password to protect this note'
-                : dialogMode === 'unlock'
-                ? 'Enter your password to unlock'
-                : 'Enter your password to access this note'}
-            </Text>
-
-            <View
-              className={`flex-row items-center border rounded-lg mb-6 ${
-                isDark
-                  ? 'bg-neutral-700 border-neutral-600'
-                  : 'bg-gray-50 border-gray-200'
-              }`}>
-              <TextInput
-                placeholder="Enter password"
-                placeholderTextColor={isDark ? '#737373' : '#9CA3AF'}
-                secureTextEntry={!showPassword}
-                value={passwordInput}
-                onChangeText={setPasswordInput}
-                className={`flex-1 px-4 py-3 ${
-                  isDark ? 'text-white' : 'text-gray-800'
-                }`}
-              />
-              <Pressable
-                onPress={() => setShowPassword(!showPassword)}
-                className="px-3 py-3">
-                <MaterialIcons
-                  name={showPassword ? 'visibility' : 'visibility-off'}
-                  size={20}
-                  color={isDark ? '#9CA3AF' : '#6B7280'}
-                />
-              </Pressable>
-            </View>
-
-            <View className="flex-row gap-3">
-              <Pressable
-                onPress={() => {
-                  setShowPasswordDialog(false);
-                  setPasswordInput('');
-                  setShowPassword(false);
-                  if (dialogMode === 'verify' && isPasswordPrompted === false) {
-                    navigation.goBack();
-                  }
-                }}
-                className="flex-1 py-3 px-4 rounded-lg items-center justify-center bg-gray-300">
-                <Text className="font-semibold text-gray-700">Cancel</Text>
-              </Pressable>
-              <Pressable
-                onPress={handlePasswordSubmit}
-                className="flex-1 py-3 px-4 rounded-lg bg-blue-500 items-center justify-center">
-                <Text className="font-semibold text-white">
-                  {dialogMode === 'lock' ? 'Lock' : 'Confirm'}
-                </Text>
-              </Pressable>
-            </View>
-          </View>
-        </View>
-      </Modal>
+        title={
+          dialogMode === 'lock'
+            ? '🔒 Lock Note'
+            : dialogMode === 'unlock'
+              ? '🔓 Unlock Note'
+              : '🔐 Enter Password'
+        }
+        message={
+          dialogMode === 'lock'
+            ? 'Set a password to protect this note.'
+            : dialogMode === 'unlock'
+              ? 'Enter your password to remove the lock.'
+              : 'Enter your password to access this note.'
+        }
+        submitLabel={dialogMode === 'lock' ? 'Lock' : 'Confirm'}
+        onSubmit={handlePasswordSubmit}
+        onCancel={handlePasswordCancel}
+      />
     </View>
   );
 }
