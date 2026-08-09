@@ -92,7 +92,7 @@ const HomeScreen = () => {
 
   return (
     <View className="flex-1 bg-white px-3 pt-4 dark:bg-neutral-900">
-      <Stack.Screen options={{ title: 'Note Keeping' }} />
+      <Stack.Screen options={{ title: 'Mero Note' }} />
       <FlatList
         data={buildGridItems(notes)}
         keyExtractor={(item) => item.key}
