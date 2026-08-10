@@ -1,6 +1,6 @@
 import { MaterialIcons } from '@expo/vector-icons';
 import { Stack, useLocalSearchParams, useNavigation } from 'expo-router';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Pressable, ScrollView, Text, TextInput, useColorScheme, View } from 'react-native';
 import { actions, FONT_SIZE, RichEditor } from 'react-native-pell-rich-editor';
 import Animated, { useAnimatedKeyboard, useAnimatedStyle } from 'react-native-reanimated';
@@ -53,6 +53,35 @@ export default function NoteEditorScreen() {
 
   const editorRef = useRef<RichEditor>(null);
   const editorScrollRef = useRef<ScrollView>(null);
+  const isToolbarRegistered = useRef(false);
+
+  // Must keep a stable identity: RichEditor compares editorStyle by reference and
+  // pushes it across the bridge whenever it changes, which with an inline object
+  // meant a message on every keystroke.
+  const editorStyle = useMemo(
+    () => ({
+      backgroundColor: isDark ? '#171717' : '#FFFFFF',
+      color: isDark ? '#F5F5F5' : '#111827',
+      placeholderColor: isDark ? '#737373' : '#9CA3AF',
+      contentCSSText: 'font-size: 16px; padding: 12px; padding-bottom: 24px;',
+      cssText:
+        '.pell-content ol, .pell-content ul { padding-left: 14px; margin-left: 0; margin-top: 4px; margin-bottom: 4px; }',
+    }),
+    [isDark]
+  );
+
+  // Surfaces why a style silently failed to apply to a selection.
+  const handleEditorMessage = useCallback((message: { type?: string; data?: unknown }) => {
+    if (message?.type !== 'STYLE_DIAG') return;
+    const diagnostic = message.data as Record<string, unknown>;
+    Alert.alert(
+      'Formatting did not apply',
+      `tracker installed: ${diagnostic.tracker}\n` +
+        `saved selection: ${diagnostic.saved}\n` +
+        `live ranges: ${diagnostic.liveRanges}\n` +
+        `live collapsed: ${diagnostic.liveCollapsed}`
+    );
+  }, []);
   // Kept in a ref so scroll bookkeeping never triggers a re-render while typing.
   const editorViewport = useRef({ height: 0, offset: 0 });
 
@@ -320,9 +349,14 @@ export default function NoteEditorScreen() {
   // events (which, unlike selectionchange, never fire when the WebView blurs and
   // Android collapses the selection) and restore it before running a command.
   const installSelectionTracker = () => {
-    editorRef.current?.registerToolbar((items) => {
-      setActiveActions(items.map((item) => (typeof item === 'string' ? item : item.type)));
-    });
+    // registerToolbar appends to an array, and this runs on every focus, so guard
+    // it or the listener list grows for the life of the screen.
+    if (!isToolbarRegistered.current) {
+      isToolbarRegistered.current = true;
+      editorRef.current?.registerToolbar((items) => {
+        setActiveActions(items.map((item) => (typeof item === 'string' ? item : item.type)));
+      });
+    }
     // Idempotent, and safe to call from several lifecycle hooks: the flag is only
     // latched once the listeners are actually attached, and it retries until the
     // editor element exists rather than giving up on the first miss.
@@ -436,6 +470,22 @@ export default function NoteEditorScreen() {
             selection.addRange(restored);
           } catch (error) {}
         } else {
+          // No usable saved selection: report why, so a silent no-op on selected
+          // text is diagnosable instead of just "nothing happened".
+          var live = window.getSelection();
+          if (window.ReactNativeWebView) {
+            window.ReactNativeWebView.postMessage(JSON.stringify({
+              type: 'STYLE_DIAG',
+              data: {
+                tracker: !!window.__selectionTrackerInstalled,
+                saved: window.__savedRange
+                  ? (window.__savedRange.collapsed ? 'collapsed' : 'present')
+                  : 'null',
+                liveRanges: live ? live.rangeCount : -1,
+                liveCollapsed: live && live.rangeCount ? live.getRangeAt(0).collapsed : null
+              }
+            }));
+          }
           content.focus();
           document.execCommand('styleWithCSS', false, true);
           document.execCommand('${execCommand}', false, '${execValue}');
@@ -505,18 +555,12 @@ export default function NoteEditorScreen() {
               initialContentHTML={contentHtml}
               placeholder="Start typing your note..."
               initialHeight={320}
-              editorStyle={{
-                backgroundColor: isDark ? '#171717' : '#FFFFFF',
-                color: isDark ? '#F5F5F5' : '#111827',
-                placeholderColor: isDark ? '#737373' : '#9CA3AF',
-                contentCSSText: 'font-size: 16px; padding: 12px; padding-bottom: 24px;',
-                cssText:
-                  '.pell-content ol, .pell-content ul { padding-left: 14px; margin-left: 0; margin-top: 4px; margin-bottom: 4px; }',
-              }}
+              editorStyle={editorStyle}
               editorInitializedCallback={installSelectionTracker}
               onFocus={installSelectionTracker}
               onChange={setContentHtml}
               onCursorPosition={handleCursorPosition}
+              onMessage={handleEditorMessage}
             />
           </ScrollView>
         </Animated.View>

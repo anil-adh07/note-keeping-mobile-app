@@ -48,3 +48,9 @@ example
 
 # Claude
 .claude/
+
+# EAS / Android signing credentials
+credentials.json
+credentials/
+*.jks
+*.keystore
